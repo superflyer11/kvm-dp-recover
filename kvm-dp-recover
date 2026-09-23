@@ -1,0 +1,525 @@
+#!/usr/bin/env python3
+"""Relight DisplayPort monitors that stay dark after a KVM switch or wake.
+
+KDE Plasma's compositor (KWin) on Wayland can report a monitor as enabled and
+working while it shows nothing. Two causes are handled:
+
+  * KVM switch-back: the DisplayPort links are lost and never retrained, so
+    those screens stay dark while HDMI recovers. Fully disabling and
+    re-enabling the outputs forces a real modeset.
+  * Wake from sleep: an HDR monitor can stay dark even after that modeset.
+    Dropping it to SDR and back to HDR gives it a signal it accepts.
+
+So a recovery is: disable the configured outputs, re-enable them with the
+layout they had, then cycle HDR on the configured HDR monitors. Each completed
+stage is remembered so a transient disconnect retries the unfinished stage
+instead of blanking the other screens again.
+
+Timing matters: a modeset while the KVM links were still coming up has hung
+nvidia-drm (pageflip timeouts, reboot needed). So this waits until hotplug
+events have stopped for a quiet period, only modesets when every configured
+monitor is connected, and retries interrupted recovery after another quiet
+period.
+
+Monitors are named in the config file by the name, serial number or product
+code in their EDID. To see them:
+  kvm-dp-recover --list
+Run a recovery once by hand:
+  kvm-dp-recover --now
+Logs go to the journal:
+  journalctl --user -u kvm-dp-recover -f
+"""
+
+import argparse
+from dataclasses import dataclass
+import glob
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import tomllib
+
+import gi
+
+gi.require_version("GUdev", "1.0")
+from gi.repository import Gio, GLib, GUdev  # noqa: E402
+
+CONFIG_PATH = (
+    Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    / "kvm-dp-recover"
+    / "config.toml"
+)
+EX_CONFIG = 78  # sysexits.h; the unit does not restart on a bad config
+
+COOLDOWN_S = 30  # ignore our own hotplug only after a recovery changed something
+DOCTOR_TIMEOUT_S = 30  # KWin can stall while a link is being trained
+MAX_ATTEMPTS = 3  # bounded retries even if no further hotplug event arrives
+HDR_SETTLE_S = 3  # let the re-enabled outputs settle before touching HDR
+HDR_OFF_S = 3  # how long to hold SDR before re-enabling HDR
+
+EDID_HEADER = b"\x00\xff\xff\xff\xff\xff\xff\x00"
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Config:
+    monitors: tuple  # retrained after a KVM switch or wake
+    hdr_monitors: tuple = ()  # HDR cycled after the retrain; a subset of monitors
+    quiet_seconds: int = 15  # hotplug must be quiet this long before touching the outputs
+    off_seconds: int = 4  # how long the outputs stay disabled
+
+
+def load_config(path):
+    try:
+        with open(path, "rb") as handle:
+            data = tomllib.load(handle)
+    except FileNotFoundError:
+        raise ConfigError(
+            f"no config at {path}; run `kvm-dp-recover --list` to see your monitors"
+        ) from None
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        raise ConfigError(f"cannot read {path}: {err}") from None
+
+    unknown = sorted(set(data) - {"monitors", "hdr_monitors", "quiet_seconds", "off_seconds"})
+    if unknown:
+        raise ConfigError(f"{path}: unknown setting {', '.join(unknown)}")
+
+    def names(key):
+        value = data.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+            raise ConfigError(f"{path}: {key} must be a list of monitor names")
+        value = tuple(v.strip() for v in value)
+        if len(set(value)) != len(value):
+            raise ConfigError(f"{path}: {key} names a monitor twice")
+        return value
+
+    monitors = names("monitors")
+    if not monitors:
+        raise ConfigError(f"{path}: monitors must name at least one monitor")
+    hdr_monitors = names("hdr_monitors")
+    stray = [m for m in hdr_monitors if m not in monitors]
+    if stray:
+        raise ConfigError(f"{path}: hdr_monitors must also be in monitors: {', '.join(stray)}")
+
+    seconds = {}
+    for key in ("quiet_seconds", "off_seconds"):
+        if key in data:
+            value = data[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ConfigError(f"{path}: {key} must be a whole number of seconds, at least 1")
+            seconds[key] = value
+    return Config(monitors, hdr_monitors, **seconds)
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def doctor(*args):
+    result = subprocess.run(
+        ["kscreen-doctor", *args],
+        capture_output=True,
+        text=True,
+        timeout=DOCTOR_TIMEOUT_S,
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(f"kscreen-doctor {' '.join(args)} failed: {detail}")
+    return result.stdout
+
+
+def edid_identity(data):
+    """Return the name, serial number and product code a monitor's EDID gives."""
+    if len(data) < 128 or data[:8] != EDID_HEADER:
+        return {}
+    vendor = int.from_bytes(data[8:10], "big")
+    pnp = "".join(chr(((vendor >> shift) & 0x1F) + ord("A") - 1) for shift in (10, 5, 0))
+    identity = {"product": f"{pnp}{int.from_bytes(data[10:12], 'little'):04X}"}
+    for offset in range(54, 126, 18):
+        descriptor = data[offset:offset + 18]
+        key = {0xFC: "name", 0xFF: "serial"}.get(descriptor[3])
+        if descriptor[:3] == b"\x00\x00\x00" and key:
+            text = descriptor[5:18].decode("ascii", "replace").split("\n")[0].strip()
+            if text:
+                identity[key] = text
+    return identity
+
+
+def edid_for(name):
+    for path in glob.glob(f"/sys/class/drm/card*-{name}/edid"):
+        try:
+            identity = edid_identity(Path(path).read_bytes())
+        except OSError:
+            continue  # connector may disappear during hotplug
+        if identity:
+            return identity
+    return {}
+
+
+def outputs():
+    """Every output KWin knows, tagged with the identity of the monitor on it."""
+    result = json.loads(doctor("-j")).get("outputs", [])
+    for output in result:
+        output["edid"] = edid_for(output["name"])
+    return result
+
+
+def resolve(entries, current):
+    """Map config entries to outputs again each time; cables can move mid-retry."""
+    result = {}
+    for entry in entries:
+        matches = [o for o in current if entry in o["edid"].values()]
+        if len(matches) > 1:
+            names = ", ".join(o["name"] for o in matches)
+            raise RuntimeError(f"{entry!r} matches {names}; name it by serial number instead")
+        if matches:
+            result[entry] = matches[0]
+    return result
+
+
+def connector_status(name):
+    statuses = []
+    for path in glob.glob(f"/sys/class/drm/card*-{name}/status"):
+        try:
+            with open(path) as handle:
+                statuses.append(handle.read().strip())
+        except OSError:
+            continue  # connector may disappear during hotplug
+    if "connected" in statuses:
+        return "connected"
+    return statuses[0] if statuses else "missing"
+
+
+def all_connected(current, entries):
+    return all(
+        entry in current
+        and current[entry].get("connected")
+        and connector_status(current[entry]["name"]) == "connected"
+        for entry in entries
+    )
+
+
+def has_hdr_controls(state):
+    return state.get("hdr") is not None and state.get("wcg") is not None
+
+
+class Recovery:
+    def __init__(self, config, hdr_only=False):
+        self.config = config
+        self.stage = "hdr-off" if hdr_only else "disable"
+        self.layout = None
+        self.want_hdr = {}  # retained across retries, including while HDR is off
+        self.changed = False  # whether any output was touched, so hotplug may follow
+
+    def run(self):
+        """Return True only after the whole recovery has been verified."""
+        monitors = self.config.monitors
+        if self.stage == "disable":
+            snapshot = outputs()
+            current = resolve(monitors, snapshot)
+            if not all_connected(current, monitors):
+                return False
+            # Save every output's position and priority, before disabling
+            # anything. KWin may rearrange the remaining desktop during reset.
+            self.layout = snapshot
+            self.want_hdr = {m: bool(current[m].get("hdr")) for m in self.config.hdr_monitors}
+            names = [current[m]["name"] for m in monitors]
+            log(f"re-enabling {', '.join(names)} (identified by monitor EDID)")
+            # Even a timeout may have disabled the screens. The next attempt
+            # must restore them, never repeat the disable stage.
+            self.stage = "enable"
+            self.changed = True
+            doctor(*(f"output.{name}.disable" for name in names))
+            time.sleep(self.config.off_seconds)
+
+        if self.stage == "enable":
+            snapshot = outputs()
+            current = resolve(monitors, snapshot)
+            if not all_connected(current, monitors):
+                return False
+            enable = [f"output.{current[m]['name']}.enable" for m in monitors]
+            for saved in self.layout or snapshot:
+                target = same_monitor(saved, snapshot)
+                if target and saved.get("enabled"):
+                    pos = saved["pos"]
+                    enable.append(f"output.{target}.position.{pos['x']},{pos['y']}")
+                    enable.append(f"output.{target}.priority.{saved['priority']}")
+            self.changed = True
+            doctor(*enable)
+            current = resolve(monitors, outputs())
+            for m in monitors:
+                state = current.get(m)
+                if not state or not state.get("enabled") or not state.get("connected"):
+                    return False
+            self.stage = "hdr-off"
+
+        if self.stage == "hdr-off":
+            targets = [m for m in self.config.hdr_monitors if self.want_hdr.get(m) is not False]
+            if not targets:
+                return True
+            time.sleep(HDR_SETTLE_S)
+            current = resolve(targets, outputs())
+            for m in targets:
+                state = current.get(m)
+                if not state or connector_status(state["name"]) != "connected":
+                    return False
+                if not state.get("enabled"):
+                    self.stage = "enable"
+                    return False
+                if not has_hdr_controls(state):
+                    log(f"{m} on {state['name']} has no HDR controls; waiting for valid output information")
+                    return False
+                self.want_hdr.setdefault(m, bool(state["hdr"]))
+            # Respect a choice to run a screen in SDR.
+            targets = [m for m in targets if self.want_hdr[m]]
+            if not targets:
+                return True
+            names = [current[m]["name"] for m in targets]
+            log(f"cycling HDR on {', '.join(names)}")
+            self.changed = True
+            doctor(*(f"output.{name}.{key}.disable" for name in names for key in ("hdr", "wcg")))
+            current = resolve(targets, outputs())
+            if any(not current.get(m) or current[m].get("hdr") or current[m].get("wcg") for m in targets):
+                return False
+            self.stage = "hdr-on"
+            time.sleep(HDR_OFF_S)
+
+        targets = [m for m in self.config.hdr_monitors if self.want_hdr.get(m)]
+        if not targets:
+            return True
+        current = resolve(targets, outputs())
+        for m in targets:
+            state = current.get(m)
+            if not state or connector_status(state["name"]) != "connected" or not has_hdr_controls(state):
+                return False
+        names = [current[m]["name"] for m in targets]
+        doctor(*(f"output.{name}.{key}.enable" for name in names for key in ("hdr", "wcg")))
+        current = resolve(targets, outputs())
+        return all(
+            current.get(m) and all(current[m].get(key) for key in ("enabled", "connected", "hdr", "wcg"))
+            for m in targets
+        )
+
+
+def same_monitor(saved, snapshot):
+    """Return the output a saved monitor is on now, or None."""
+    if not saved["edid"]:
+        return None
+    matches = [o for o in snapshot if o["edid"] == saved["edid"]]
+    if len(matches) > 1:
+        # Identical monitors without serial numbers: fall back to the connector.
+        matches = [o for o in matches if o["name"] == saved["name"]]
+    return matches[0]["name"] if len(matches) == 1 else None
+
+
+class Watcher:
+    def __init__(self, config):
+        self.config = config
+        self.pending = None
+        self.last_recover = None
+        self.recovery = None
+        self.attempts = 0
+        self.retry_after = 0
+
+        self.udev = GUdev.Client(subsystems=["drm"])
+        self.udev.connect("uevent", self._on_uevent)
+
+        system_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        system_bus.signal_subscribe(
+            "org.freedesktop.login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            "/org/freedesktop/login1",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_prepare_for_sleep,
+        )
+        session_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        session_bus.signal_subscribe(
+            "org.freedesktop.ScreenSaver",
+            "org.freedesktop.ScreenSaver",
+            "ActiveChanged",
+            "/ScreenSaver",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_active_changed,
+        )
+        log(f"watching for login, unlock, wake and DRM hotplug to recover {', '.join(config.monitors)}")
+        self.schedule("session startup")
+
+    def _on_uevent(self, _client, action, device):
+        if action == "change" and device.get_property("HOTPLUG") == "1":
+            self.schedule("DRM hotplug settled", hotplug=True)
+
+    def _on_active_changed(self, _conn, _sender, _path, _iface, _signal, params):
+        if not params.unpack()[0] and self.config.hdr_monitors:
+            # Unlock need not generate a DRM event. Only retrain HDR unless a
+            # full recovery is already pending from wake or a KVM switch.
+            self.schedule("screen unlocked", hdr_only=True)
+
+    def _on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params):
+        if params.unpack()[0]:
+            # GLib timers freeze during suspend; a pending one would otherwise
+            # fire moments after wake, while the links are still training.
+            if self.pending is not None:
+                GLib.source_remove(self.pending)
+                self.pending = None
+        else:
+            self.last_recover = None  # a pre-sleep cooldown must not swallow the wake
+            self.retry_after = 0
+            self.recovery = None
+            self.attempts = 0
+            self.schedule("resumed from sleep")
+
+    def schedule(self, reason, hdr_only=False, hotplug=False):
+        if (
+            hotplug
+            and self.recovery is None
+            and self.last_recover is not None
+            and time.monotonic() - self.last_recover < COOLDOWN_S
+        ):
+            return
+        if self.recovery is None:
+            self.recovery = Recovery(self.config, hdr_only=hdr_only)
+            self.attempts = 0
+        elif not hdr_only and self.attempts == 0 and self.recovery.stage == "hdr-off":
+            # A KVM event after unlock still needs the links retrained.
+            self.recovery = Recovery(self.config)
+        # Restart the quiet period on every event, so a quick away-and-back
+        # never gets a modeset while links are still training.
+        if self.pending is not None:
+            GLib.source_remove(self.pending)
+        delay = max(self.config.quiet_seconds, int(self.retry_after - time.monotonic()) + 1)
+        self.pending = GLib.timeout_add_seconds(delay, self._fire, reason)
+
+    def _fire(self, reason):
+        self.pending = None
+        log(reason)
+        self.attempts += 1
+        completed = False
+        try:
+            completed = self.recovery.run()
+        except Exception as err:  # one bad attempt must not break the watcher
+            log(f"recovery failed: {err!r}")
+        if completed:
+            # Only a recovery that touched the outputs causes hotplug of its
+            # own; a no-op must not hide the next KVM switch.
+            self.last_recover = time.monotonic() if self.recovery.changed else None
+            self.recovery = None
+            self.attempts = 0
+            self.retry_after = 0
+            log("recovery complete; outputs and HDR verified")
+        elif self.attempts < MAX_ATTEMPTS:
+            # Do not apply the success cooldown here: the reconnect may be
+            # queued while run() blocks, or there may be no further event.
+            self.last_recover = None
+            self.schedule(f"retrying interrupted recovery at {self.recovery.stage}", hdr_only=True)
+        else:
+            self.last_recover = None
+            self.retry_after = time.monotonic() + COOLDOWN_S
+            self.attempts = 0
+            log(f"recovery incomplete at {self.recovery.stage}; waiting for reconnect or unlock")
+        return False
+
+
+def list_outputs(config, note=None):
+    """Print each output with the names a config entry can use for its monitor."""
+    snapshot = outputs()
+    roles = {}
+    notes = [note] if note else []
+    if config:
+        try:
+            found = resolve(config.monitors, snapshot)
+        except RuntimeError as err:
+            found = {}
+            notes.append(str(err))
+        for entry, output in found.items():
+            roles[output["name"]] = "retrain + HDR" if entry in config.hdr_monitors else "retrain"
+        missing = [m for m in config.monitors if m not in found]
+        if missing and found:
+            notes.append(f"not connected or not found: {', '.join(missing)}")
+
+    rows = [("OUTPUT", "STATE", "NAME", "SERIAL", "PRODUCT", "HDR", "CONFIGURED")]
+    for output in snapshot:
+        edid = output["edid"]
+        if output.get("enabled"):
+            state = "enabled"
+        else:
+            state = "connected" if output.get("connected") else "disconnected"
+        hdr = ("on" if output["hdr"] else "off") if has_hdr_controls(output) else "-"
+        rows.append((
+            output["name"], state, edid.get("name", "-"), edid.get("serial", "-"),
+            edid.get("product", "-"), hdr, roles.get(output["name"], ""),
+        ))
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    for row in rows:
+        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+    for line in notes:
+        print(f"\n{line}")
+
+
+def recover_now(config):
+    recovery = Recovery(config)
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            if recovery.run():
+                return 0
+        except (RuntimeError, subprocess.TimeoutExpired) as err:
+            log(f"recovery failed: {err}")
+        if recovery.stage == "disable" or attempt == MAX_ATTEMPTS:
+            break  # nothing was touched yet, or out of attempts
+        # Screens may be blank now; never exit without trying to finish.
+        log(f"retrying at {recovery.stage} in {config.quiet_seconds}s")
+        time.sleep(config.quiet_seconds)
+    log(f"recovery incomplete at {recovery.stage}")
+    return 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--now", action="store_true", help="recover once and exit")
+    action.add_argument(
+        "--list", action="store_true", help="show outputs and the names their monitors can be configured by"
+    )
+    parser.add_argument("--config", type=Path, default=CONFIG_PATH, help=f"config file (default: {CONFIG_PATH})")
+    args = parser.parse_args()
+
+    try:
+        config = load_config(args.config)
+    except ConfigError as err:
+        if not args.list:
+            log(err)
+            return EX_CONFIG
+        config = None
+        if args.config.exists():
+            note = str(err)
+        else:
+            note = f"no config yet; list the monitors to retrain in {args.config}"
+    else:
+        note = None
+
+    try:
+        if args.list:
+            list_outputs(config, note)
+            return 0
+        if args.now:
+            return recover_now(config)
+    except FileNotFoundError as err:
+        log(f"{err.filename} not found; it comes with KDE Plasma's kscreen package")
+        return 1
+    except RuntimeError as err:
+        log(err)
+        return 1
+
+    Watcher(config)
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

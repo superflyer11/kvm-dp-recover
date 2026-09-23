@@ -1,0 +1,4 @@
+/kvm-dp-recover.service
+__pycache__/
+/packaging/arch/*
+!/packaging/arch/PKGBUILD

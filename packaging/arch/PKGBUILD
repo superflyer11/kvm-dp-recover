@@ -1,0 +1,28 @@
+# Maintainer: superflyer11 <37738739+superflyer11@users.noreply.github.com>
+pkgname=kvm-dp-recover
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Relight DisplayPort monitors that stay dark after a KVM switch or wake on KDE Plasma"
+arch=('any')
+url="https://github.com/superflyer11/kvm-dp-recover"
+license=('MIT')
+depends=('python' 'python-gobject' 'libgudev' 'kscreen')
+makedepends=('git')
+source=("git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname"
+  make PREFIX=/usr
+}
+
+check() {
+  cd "$pkgname"
+  make check
+}
+
+package() {
+  cd "$pkgname"
+  make DESTDIR="$pkgdir" PREFIX=/usr install
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,19 @@
+[Unit]
+Description=Relight DisplayPort monitors after login, unlock, KVM switch-back and wake
+Documentation=https://github.com/superflyer11/kvm-dp-recover
+PartOf=graphical-session.target
+# No After=graphical-session.target: WantedBy=plasma-workspace.target already
+# orders the target after this unit, and graphical-session.target comes after
+# plasma-workspace.target, so adding it creates an ordering cycle.
+
+[Service]
+Type=simple
+ExecStart=@BINDIR@/kvm-dp-recover
+Restart=on-failure
+RestartSec=5
+# A missing or invalid config exits 78; restarting would not fix it.
+RestartPreventExitStatus=78
+Slice=app.slice
+
+[Install]
+WantedBy=plasma-workspace.target

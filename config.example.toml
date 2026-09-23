@@ -1,0 +1,25 @@
+# kvm-dp-recover configuration: ~/.config/kvm-dp-recover/config.toml
+#
+# Name each monitor by the NAME, SERIAL or PRODUCT column of
+#   kvm-dp-recover --list
+# Two identical monitors share a name and product code, so use their serial
+# numbers.
+
+# Monitors that stay dark after a KVM switch or wake. They are disabled for a
+# few seconds and re-enabled with the layout they had, which retrains the link.
+# They must all be connected before anything happens, and they are always
+# re-enabled, even if you had turned one off.
+monitors = ["Acme P24", "Acme Q27 HDR"]
+
+# Monitors that also need HDR turned off and on again after the retrain. Each
+# must also be in `monitors`. A monitor you run in SDR is left alone. Leave this
+# out if none of your monitors need it.
+hdr_monitors = ["Acme Q27 HDR"]
+
+# How long hotplug events must stop before acting (default 15). A modeset while
+# a KVM is still bringing its links up has hung nvidia-drm, so raise this if a
+# recovery ever starts too early; lowering it is at your own risk.
+# quiet_seconds = 15
+
+# How long the monitors stay disabled during a retrain (default 4).
+# off_seconds = 4
