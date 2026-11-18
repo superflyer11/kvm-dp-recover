@@ -11,9 +11,11 @@
 # re-enabled, even if you had turned one off.
 monitors = ["Acme P24", "Acme Q27 HDR"]
 
-# Monitors that also need HDR turned off and on again after the retrain. Each
-# must also be in `monitors`. A monitor you run in SDR is left alone. Leave this
-# out if none of your monitors need it.
+# HDR monitors that can stay dark even after the retrain, until HDR is turned
+# off and on again. Each must also be in `monitors`. Only `kvm-dp-recover --now`
+# does this: a dark HDR monitor looks the same as a working one, so an automatic
+# HDR cycle would flicker it after every wake. A monitor you run in SDR is left
+# alone. Leave this out if none of your monitors need it.
 hdr_monitors = ["Acme Q27 HDR"]
 
 # How long hotplug events must stop before acting (default 15). A modeset while

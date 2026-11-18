@@ -13,15 +13,15 @@ fixes it.
 This is common with KVMs that don't emulate EDID. When you switch away, every
 connector disconnects. When you switch back, the DisplayPort link is never
 retrained, even though KWin (Plasma's compositor) thinks the output is
-working. HDR monitors can have a second version of the problem after sleep:
-they stay dark until HDR is turned off and on again.
+working. HDR monitors occasionally have a second version of the problem after
+sleep: they stay dark until HDR is turned off and on again.
 
 kvm-dp-recover does that off-and-on for you, at a moment when it is safe to.
 
 ## What it does
 
 It runs as a systemd user service and watches for DRM hotplug events, wake
-from sleep, login and screen unlock. After one of them:
+from sleep and login. After one of them:
 
 1. It waits until hotplug events have stopped for 15 seconds. A modeset while
    the KVM is still bringing its links up has hung nvidia-drm hard enough to
@@ -30,8 +30,13 @@ from sleep, login and screen unlock. After one of them:
    otherwise.
 3. It saves the position and priority of every monitor, disables the listed
    ones for 4 seconds, then re-enables them with that layout.
-4. For monitors listed as HDR monitors that were running in HDR, it turns HDR
-   off for 3 seconds and back on.
+
+It never touches HDR on its own. KWin reports a dark HDR monitor exactly like
+a working one, so there is no way to tell when the HDR fix is needed, and
+doing it anyway would flicker a working screen after every wake. If an HDR
+monitor is still dark after a recovery, run `kvm-dp-recover --now`. That does
+steps 2 and 3, then turns HDR off for 3 seconds and back on for the monitors
+listed as HDR monitors that were running in HDR.
 
 Each step is checked with `kscreen-doctor` before the next one starts. If a
 monitor drops out partway through, only the unfinished step is retried, up to
@@ -76,7 +81,7 @@ HDMI-A-1  enabled  Other 27      -            OTH2700  -
 ```
 
 Create `~/.config/kvm-dp-recover/config.toml` naming the monitors that stay
-dark, and any that need HDR cycled:
+dark, and any that need HDR cycled when you run `--now`:
 
 ```toml
 monitors = ["Acme P24", "Acme Q27 HDR"]
@@ -106,7 +111,7 @@ Watch what it does:
 journalctl --user -u kvm-dp-recover -f
 ```
 
-Run a recovery by hand: `kvm-dp-recover --now`.
+Run a recovery by hand, including the HDR cycle: `kvm-dp-recover --now`.
 
 If a screen stays dark and the kernel log shows `Pageflip timed out` or
 `Flip event timeout`, the NVIDIA driver is hung and no modeset will help.

@@ -1,5 +1,5 @@
 [Unit]
-Description=Relight DisplayPort monitors after login, unlock, KVM switch-back and wake
+Description=Relight DisplayPort monitors after login, KVM switch-back and wake
 Documentation=https://github.com/superflyer11/kvm-dp-recover
 PartOf=graphical-session.target
 # No After=graphical-session.target: WantedBy=plasma-workspace.target already

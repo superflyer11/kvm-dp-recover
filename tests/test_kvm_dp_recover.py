@@ -67,6 +67,9 @@ class FakeDisplays(unittest.TestCase):
         self.sleep = p.start()
         self.addCleanup(p.stop)
 
+    def hdr_commands(self):
+        return [args for args in self.commands if any(".hdr." in arg for arg in args)]
+
     def swap_dp_ports(self):
         self.states["DP-1"], self.states["DP-3"] = self.states["DP-3"], self.states["DP-1"]
         self.edids["DP-1"], self.edids["DP-3"] = self.edids["DP-3"], self.edids["DP-1"]
@@ -85,8 +88,14 @@ class RecoveryTests(FakeDisplays):
         self.assertEqual(len(disables), 1)
         self.assertTrue(all(s["enabled"] for s in self.states.values()))
 
+    def test_automatic_recovery_retrains_but_leaves_hdr_alone(self):
+        self.assertTrue(app.Recovery(self.config).run())
+        self.assertIn(("output.DP-1.disable", "output.DP-3.disable"), self.commands)
+        self.assertEqual(self.hdr_commands(), [])
+        self.assertTrue(self.states["DP-3"]["hdr"])
+
     def test_interrupted_hdr_reset_retries_without_blanking_other_screens(self):
-        recovery = app.Recovery(self.config)
+        recovery = app.Recovery(self.config, cycle_hdr=True)
         with patch.object(app, "all_connected", return_value=True), patch.object(
             app, "connector_status", return_value="disconnected"
         ):
@@ -100,8 +109,10 @@ class RecoveryTests(FakeDisplays):
         ])
 
     def test_disconnect_with_hdr_off_restores_it_on_retry(self):
-        recovery = app.Recovery(self.config, hdr_only=True)
-        with patch.object(app, "connector_status", side_effect=["connected", "disconnected"]):
+        recovery = app.Recovery(self.config, cycle_hdr=True)
+        with patch.object(app, "all_connected", return_value=True), patch.object(
+            app, "connector_status", side_effect=["connected", "disconnected"]
+        ):
             self.assertFalse(recovery.run())
         self.assertEqual(recovery.stage, "hdr-on")
         self.assertFalse(self.states["DP-3"]["hdr"])
@@ -119,22 +130,24 @@ class RecoveryTests(FakeDisplays):
         self.assertFalse(any("output.DP-1.disable" in args for args in self.commands))
 
     def test_unapplied_hdr_command_is_not_success(self):
-        recovery = app.Recovery(self.config, hdr_only=True)
+        recovery = app.Recovery(self.config, cycle_hdr=True)
         with patch.object(app, "doctor", return_value=""):
             self.assertFalse(recovery.run())
         self.assertEqual(recovery.stage, "hdr-off")
 
     def test_swapped_cables_target_the_hdr_monitor_on_its_new_port(self):
         self.swap_dp_ports()
-        self.assertTrue(app.Recovery(self.config, hdr_only=True).run())
-        self.assertEqual(self.commands, [
+        self.assertTrue(app.Recovery(self.config, cycle_hdr=True).run())
+        self.assertEqual(self.hdr_commands(), [
             ("output.DP-1.hdr.disable", "output.DP-1.wcg.disable"),
             ("output.DP-1.hdr.enable", "output.DP-1.wcg.enable"),
         ])
 
     def test_cables_moved_mid_retry_are_resolved_again(self):
-        recovery = app.Recovery(self.config, hdr_only=True)
-        with patch.object(app, "connector_status", side_effect=["connected", "disconnected"]):
+        recovery = app.Recovery(self.config, cycle_hdr=True)
+        with patch.object(app, "all_connected", return_value=True), patch.object(
+            app, "connector_status", side_effect=["connected", "disconnected"]
+        ):
             self.assertFalse(recovery.run())
         self.swap_dp_ports()
         self.commands.clear()
@@ -142,23 +155,17 @@ class RecoveryTests(FakeDisplays):
         self.assertEqual(self.commands, [("output.DP-1.hdr.enable", "output.DP-1.wcg.enable")])
 
     def test_missing_hdr_monitor_never_sends_hdr_to_another_monitor(self):
-        del self.edids["DP-3"]
-        self.assertFalse(app.Recovery(self.config, hdr_only=True).run())
-        self.assertEqual(self.commands, [])
+        # The HDR monitor vanishes between the retrain and the HDR cycle.
+        self.sleep.side_effect = lambda seconds: seconds == app.HDR_SETTLE_S and self.edids.pop("DP-3")
+        self.assertFalse(app.Recovery(self.config, cycle_hdr=True).run())
+        self.assertEqual(self.hdr_commands(), [])
 
     def test_user_selected_sdr_is_not_overridden(self):
         self.states["DP-3"].update(hdr=False, wcg=False)
-        recovery = app.Recovery(self.config)
+        recovery = app.Recovery(self.config, cycle_hdr=True)
         self.assertTrue(recovery.run())
         self.assertFalse(self.states["DP-3"]["hdr"])
-        self.assertFalse(any(".hdr." in arg for args in self.commands for arg in args))
-
-    def test_sdr_unlock_touches_nothing(self):
-        self.states["DP-3"].update(hdr=False, wcg=False)
-        recovery = app.Recovery(self.config, hdr_only=True)
-        self.assertTrue(recovery.run())
-        self.assertEqual(self.commands, [])
-        self.assertFalse(recovery.changed)
+        self.assertEqual(self.hdr_commands(), [])
 
     def test_portrait_layout_and_priorities_survive_reset(self):
         self.swap_dp_ports()
@@ -180,8 +187,8 @@ class RecoveryTests(FakeDisplays):
     def test_hdr_monitors_are_cycled_together(self):
         self.states["DP-1"].update(hdr=True, wcg=True)
         config = app.Config(monitors=CONFIG.monitors, hdr_monitors=CONFIG.monitors)
-        self.assertTrue(app.Recovery(config, hdr_only=True).run())
-        self.assertEqual(self.commands, [
+        self.assertTrue(app.Recovery(config, cycle_hdr=True).run())
+        self.assertEqual(self.hdr_commands(), [
             ("output.DP-1.hdr.disable", "output.DP-1.wcg.disable", "output.DP-3.hdr.disable", "output.DP-3.wcg.disable"),
             ("output.DP-1.hdr.enable", "output.DP-1.wcg.enable", "output.DP-3.hdr.enable", "output.DP-3.wcg.enable"),
         ])
@@ -189,18 +196,26 @@ class RecoveryTests(FakeDisplays):
     def test_only_the_hdr_monitors_running_hdr_are_cycled(self):
         self.states["DP-1"].update(hdr=False, wcg=False)
         config = app.Config(monitors=CONFIG.monitors, hdr_monitors=CONFIG.monitors)
-        self.assertTrue(app.Recovery(config).run())
+        self.assertTrue(app.Recovery(config, cycle_hdr=True).run())
         self.assertFalse(self.states["DP-1"]["hdr"])
         self.assertTrue(self.states["DP-3"]["hdr"])
         self.assertFalse(any("DP-1.hdr" in arg for args in self.commands for arg in args))
 
     def test_retrain_only_config_never_touches_hdr(self):
         config = app.Config(monitors=CONFIG.monitors)
-        self.assertTrue(app.Recovery(config).run())
-        self.assertFalse(any(".hdr." in arg for args in self.commands for arg in args))
+        self.assertTrue(app.Recovery(config, cycle_hdr=True).run())
+        self.assertEqual(self.hdr_commands(), [])
 
 
 class RecoverNowTests(FakeDisplays):
+    def test_now_cycles_hdr_after_the_retrain(self):
+        self.assertEqual(app.recover_now(self.config), 0)
+        self.assertEqual(self.commands[0], ("output.DP-1.disable", "output.DP-3.disable"))
+        self.assertEqual(self.commands[-2:], [
+            ("output.DP-3.hdr.disable", "output.DP-3.wcg.disable"),
+            ("output.DP-3.hdr.enable", "output.DP-3.wcg.enable"),
+        ])
+
     def test_interruption_after_blanking_is_retried(self):
         with patch.object(app, "all_connected", side_effect=[True, False, True]):
             self.assertEqual(app.recover_now(self.config), 0)
@@ -290,7 +305,7 @@ class ListTests(FakeDisplays):
         self.assertTrue(lines[0].startswith("OUTPUT"))
         row = next(line for line in lines if line.startswith("DP-3"))
         self.assertIn("Acme Q27 HDR", row)
-        self.assertIn("retrain + HDR", row)
+        self.assertIn("retrain + HDR on --now", row)
         self.assertTrue(next(line for line in lines if line.startswith("HDMI-A-1")).endswith("-"))
 
 
@@ -310,12 +325,10 @@ class WatcherTests(unittest.TestCase):
         self.addCleanup(p.stop)
         self.watcher = app.Watcher(CONFIG)
 
-    def unlock(self):
-        self.watcher._on_active_changed(None, None, None, None, None, app.GLib.Variant("(b)", (False,)))
-
     def test_startup_schedules_recovery(self):
         self.timer.assert_called_once_with(CONFIG.quiet_seconds, self.watcher._fire, "session startup")
         self.assertEqual(self.watcher.recovery.stage, "disable")
+        self.assertFalse(self.watcher.recovery.cycle_hdr)
 
     def test_incomplete_recovery_retries_without_another_hotplug(self):
         self.watcher.recovery = Mock(stage="hdr-off")
@@ -336,31 +349,15 @@ class WatcherTests(unittest.TestCase):
         self.watcher.schedule("reconnected", hotplug=True)
         self.timer.assert_called_once()
 
-    def test_own_hotplug_suppressed_after_success_but_unlock_is_not(self):
-        self.watcher.recovery = Mock(changed=True)
+    def test_own_hotplug_suppressed_after_success_but_wake_is_not(self):
+        self.watcher.recovery = Mock()
         self.watcher.recovery.run.return_value = True
         self.watcher._fire("complete")
         self.timer.reset_mock()
         self.watcher.schedule("own modeset event", hotplug=True)
         self.timer.assert_not_called()
-        self.unlock()
+        self.watcher._on_prepare_for_sleep(None, None, None, None, None, app.GLib.Variant("(b)", (False,)))
         self.timer.assert_called_once()
-        self.assertEqual(self.watcher.recovery.stage, "hdr-off")
-
-    def test_no_op_recovery_does_not_hide_the_next_kvm_switch(self):
-        self.watcher.recovery = Mock(changed=False)
-        self.watcher.recovery.run.return_value = True
-        self.watcher._fire("unlock with HDR off")
-        self.timer.reset_mock()
-        self.watcher.schedule("KVM switch-back", hotplug=True)
-        self.timer.assert_called_once()
-
-    def test_unlock_does_nothing_without_hdr_monitors(self):
-        self.watcher.config = app.Config(monitors=CONFIG.monitors)
-        self.watcher.recovery = None
-        self.timer.reset_mock()
-        self.unlock()
-        self.timer.assert_not_called()
 
     def test_wake_discards_old_timers_and_retry_backoff(self):
         self.watcher._on_prepare_for_sleep(None, None, None, None, None, app.GLib.Variant("(b)", (True,)))
@@ -369,6 +366,7 @@ class WatcherTests(unittest.TestCase):
         self.watcher._on_prepare_for_sleep(None, None, None, None, None, app.GLib.Variant("(b)", (False,)))
         self.assertEqual(self.watcher.retry_after, 0)
         self.assertEqual(self.watcher.recovery.stage, "disable")
+        self.assertFalse(self.watcher.recovery.cycle_hdr)
         self.timer.assert_called_with(CONFIG.quiet_seconds, self.watcher._fire, "resumed from sleep")
 
 
