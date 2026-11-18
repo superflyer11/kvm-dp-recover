@@ -123,12 +123,41 @@ def log(msg):
     print(msg, file=sys.stderr, flush=True)
 
 
+SESSION_VARS = ("WAYLAND_DISPLAY", "DISPLAY")
+
+
+def session_env():
+    """Return the environment with the compositor's display variables.
+
+    At login this service starts before KWin exports WAYLAND_DISPLAY to the
+    systemd user manager, so its own environment never has it, and
+    kscreen-doctor aborts with "Failed to create wl_display". Read the
+    manager's current environment on every call instead.
+    """
+    env = dict(os.environ)
+    if env.get("WAYLAND_DISPLAY"):
+        return env
+    try:
+        shown = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return env
+    for line in shown.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key in SESSION_VARS and value:
+            env[key] = value
+    return env
+
+
 def doctor(*args):
     result = subprocess.run(
         ["kscreen-doctor", *args],
         capture_output=True,
         text=True,
         timeout=DOCTOR_TIMEOUT_S,
+        env=session_env(),
     )
     if result.returncode:
         detail = (result.stderr or result.stdout).strip()

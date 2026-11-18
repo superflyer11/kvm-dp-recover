@@ -378,6 +378,29 @@ class CommandTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Applying output configuration failed"):
                 app.doctor("output.DP-3.hdr.enable")
 
+    def test_display_found_when_service_started_before_the_compositor(self):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append((cmd, kw))
+            if cmd[0] == "systemctl":
+                return subprocess.CompletedProcess(cmd, 0, "HOME=/h\nWAYLAND_DISPLAY=wayland-1\nDISPLAY=:0\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        with patch.dict(app.os.environ, {}, clear=True), patch.object(app.subprocess, "run", side_effect=run):
+            app.doctor("-j")
+        env = calls[-1][1]["env"]
+        self.assertEqual((env["WAYLAND_DISPLAY"], env["DISPLAY"]), ("wayland-1", ":0"))
+        self.assertNotIn("HOME", env)
+
+    def test_own_display_is_kept(self):
+        with patch.dict(app.os.environ, {"WAYLAND_DISPLAY": "wayland-0"}, clear=True), patch.object(
+            app.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "{}", "")
+        ) as run:
+            app.doctor("-j")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs["env"]["WAYLAND_DISPLAY"], "wayland-0")
+
 
 if __name__ == "__main__":
     unittest.main()
