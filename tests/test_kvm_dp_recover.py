@@ -227,6 +227,48 @@ class RecoverNowTests(FakeDisplays):
         self.assertEqual(self.commands, [])
         self.sleep.assert_not_called()
 
+    def test_hdr_only_cycles_hdr_without_blanking_outputs_or_settle_sleep(self):
+        self.assertEqual(app.recover_now(self.config, hdr_only=True), 0)
+        self.assertEqual(self.commands, [
+            ("output.DP-3.hdr.disable", "output.DP-3.wcg.disable"),
+            ("output.DP-3.hdr.enable", "output.DP-3.wcg.enable"),
+        ])
+        self.sleep.assert_called_once_with(app.HDR_OFF_S)
+        self.assertTrue(self.states["DP-3"]["hdr"])
+        self.assertTrue(self.states["DP-3"]["wcg"])
+
+    def test_hdr_only_follows_swapped_cables(self):
+        self.swap_dp_ports()
+        self.assertEqual(app.recover_now(self.config, hdr_only=True), 0)
+        self.assertEqual(self.commands, [
+            ("output.DP-1.hdr.disable", "output.DP-1.wcg.disable"),
+            ("output.DP-1.hdr.enable", "output.DP-1.wcg.enable"),
+        ])
+
+    def test_hdr_only_respects_user_selected_sdr(self):
+        self.states["DP-3"].update(hdr=False, wcg=False)
+        self.assertEqual(app.recover_now(self.config, hdr_only=True), 0)
+        self.assertEqual(self.commands, [])
+        self.sleep.assert_not_called()
+
+    def test_hdr_only_retries_if_interrupted_after_hdr_off(self):
+        with patch.object(app, "connector_status", side_effect=["connected", "disconnected", "connected"]):
+            self.assertEqual(app.recover_now(self.config, hdr_only=True), 0)
+        self.assertEqual(self.commands, [
+            ("output.DP-3.hdr.disable", "output.DP-3.wcg.disable"),
+            ("output.DP-3.hdr.enable", "output.DP-3.wcg.enable"),
+        ])
+        self.assertTrue(self.states["DP-3"]["hdr"])
+
+    def test_hdr_only_does_not_retry_when_disabled_or_unconfigured(self):
+        self.states["DP-3"]["enabled"] = False
+        self.assertEqual(app.recover_now(self.config, hdr_only=True), 1)
+        self.assertEqual(self.commands, [])
+        self.sleep.assert_not_called()
+        no_hdr = app.Config(monitors=CONFIG.monitors)
+        self.assertEqual(app.recover_now(no_hdr, hdr_only=True), 1)
+        self.assertEqual(self.commands, [])
+
 
 class IdentityTests(unittest.TestCase):
     def output(self, connector, **edid):

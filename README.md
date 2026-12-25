@@ -33,10 +33,11 @@ from sleep and login. After one of them:
 
 It never touches HDR on its own. KWin reports a dark HDR monitor exactly like
 a working one, so there is no way to tell when the HDR fix is needed, and
-doing it anyway would flicker a working screen after every wake. If an HDR
-monitor is still dark after a recovery, run `kvm-dp-recover --now`. That does
-steps 2 and 3, then turns HDR off for 3 seconds and back on for the monitors
-listed as HDR monitors that were running in HDR.
+doing it anyway would flicker a working screen after every wake. If an HDR monitor is still dark after a wake or recovery, run
+`kvm-dp-recover --hdr-only` to toggle HDR off for 3 seconds and back on
+without blanking the other DisplayPort outputs, or `kvm-dp-recover --now` to
+do steps 2 and 3 followed by the HDR cycle for configured HDR monitors that
+were running in HDR.
 
 Each step is checked with `kscreen-doctor` before the next one starts. If a
 monitor drops out partway through, only the unfinished step is retried, up to
@@ -112,6 +113,7 @@ journalctl --user -u kvm-dp-recover -f
 ```
 
 Run a recovery by hand, including the HDR cycle: `kvm-dp-recover --now`.
+Cycle HDR only, without blanking DisplayPort outputs: `kvm-dp-recover --hdr-only`.
 
 If a screen stays dark and the kernel log shows `Pageflip timed out` or
 `Flip event timeout`, the NVIDIA driver is hung and no modeset will help.
