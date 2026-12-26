@@ -443,6 +443,23 @@ class CommandTests(unittest.TestCase):
         run.assert_called_once()
         self.assertEqual(run.call_args.kwargs["env"]["WAYLAND_DISPLAY"], "wayland-0")
 
+    def test_bare_invocation_requires_an_explicit_action(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), patch.object(app, "Watcher") as watcher:
+            with self.assertRaises(SystemExit) as ctx:
+                app.main([])
+        self.assertEqual(ctx.exception.code, 2)
+        watcher.assert_not_called()
+
+    def test_watch_flag_starts_watcher_and_mainloop(self):
+        loop = Mock()
+        with patch.object(app, "load_config", return_value=CONFIG), patch.object(
+            app, "Watcher"
+        ) as watcher, patch.object(app.GLib, "MainLoop", return_value=loop):
+            app.main(["--watch"])
+        watcher.assert_called_once_with(CONFIG)
+        loop.run.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

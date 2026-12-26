@@ -27,6 +27,8 @@ period.
 Monitors are named in the config file by the name, serial number or product
 code in their EDID. To see them:
   kvm-dp-recover --list
+Run the watcher daemon (used by the systemd unit):
+  kvm-dp-recover --watch
 Run a recovery once by hand, including the HDR cycle:
   kvm-dp-recover --now
 Cycle HDR only (fast relight without blanking DisplayPort outputs):
@@ -515,9 +517,14 @@ def recover_now(config, hdr_only=False):
     return 1
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    action = parser.add_mutually_exclusive_group()
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument(
+        "--watch",
+        action="store_true",
+        help="watch for login, wake and DRM hotplug events (used by the systemd service)",
+    )
     action.add_argument("--now", action="store_true", help="recover once, including the HDR cycle, and exit")
     action.add_argument(
         "--hdr-only",
@@ -528,7 +535,7 @@ def main():
         "--list", action="store_true", help="show outputs and the names their monitors can be configured by"
     )
     parser.add_argument("--config", type=Path, default=CONFIG_PATH, help=f"config file (default: {CONFIG_PATH})")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         config = load_config(args.config)

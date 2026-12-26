@@ -8,7 +8,7 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=@BINDIR@/kvm-dp-recover
+ExecStart=@BINDIR@/kvm-dp-recover --watch
 Restart=on-failure
 RestartSec=5
 # A missing or invalid config exits 78; restarting would not fix it.

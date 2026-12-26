@@ -114,6 +114,7 @@ journalctl --user -u kvm-dp-recover -f
 
 Run a recovery by hand, including the HDR cycle: `kvm-dp-recover --now`.
 Cycle HDR only, without blanking DisplayPort outputs: `kvm-dp-recover --hdr-only`.
+Run the watcher in the foreground (what the systemd unit runs): `kvm-dp-recover --watch`.
 
 If a screen stays dark and the kernel log shows `Pageflip timed out` or
 `Flip event timeout`, the NVIDIA driver is hung and no modeset will help.
