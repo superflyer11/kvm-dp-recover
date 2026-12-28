@@ -25,3 +25,21 @@ hdr_monitors = ["Acme Q27 HDR"]
 
 # How long the monitors stay disabled during a retrain (default 4).
 # off_seconds = 4
+
+# Whether --watch runs a recovery at login/session start (default true).
+# Set to false to avoid blanking monitors right after logging in.
+# recover_on_startup = false
+
+# Whether --watch runs a recovery after waking from sleep (default true).
+# recover_on_wake = true
+
+# Optional USB vendor:product ID (from `lsusb`) of the KVM's built-in USB hub.
+# When set, DRM hotplug events only trigger recovery after this USB device
+# disconnects and reconnects, ignoring unrelated DPMS blank/wake hotplugs.
+# kvm_usb_id = "1234:5678"
+
+# Optional desired modes to restore if a monitor loses EDID and falls back to a
+# lower resolution (for example 1024x768). Uses the same monitor names as above
+# and matches KWin's mode ID automatically.
+# [modes]
+# "Other 27" = "1920x1080@60"

@@ -43,6 +43,7 @@ import glob
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -61,12 +62,15 @@ CONFIG_PATH = (
 EX_CONFIG = 78  # sysexits.h; the unit does not restart on a bad config
 
 COOLDOWN_S = 30  # ignore the hotplug our own modeset causes after a recovery
+KVM_RETURN_WINDOW_S = 60  # window after KVM USB reconnect for DRM hotplugs
 DOCTOR_TIMEOUT_S = 30  # KWin can stall while a link is being trained
 MAX_ATTEMPTS = 3  # bounded retries even if no further hotplug event arrives
 HDR_SETTLE_S = 3  # let the re-enabled outputs settle before touching HDR
 HDR_OFF_S = 3  # how long to hold SDR before re-enabling HDR
 
 EDID_HEADER = b"\x00\xff\xff\xff\xff\xff\xff\x00"
+USB_ID_RE = re.compile(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$")
+MODE_SPEC_RE = re.compile(r"^(\d+)x(\d+)(?:@(\d+(?:\.\d+)?))?$")
 
 
 class ConfigError(Exception):
@@ -79,6 +83,22 @@ class Config:
     hdr_monitors: tuple = ()  # HDR cycled after a --now retrain; a subset of monitors
     quiet_seconds: int = 15  # hotplug must be quiet this long before touching the outputs
     off_seconds: int = 4  # how long the outputs stay disabled
+    recover_on_startup: bool = True  # schedule a recovery when --watch starts
+    recover_on_wake: bool = True  # schedule a recovery on resume from sleep
+    kvm_usb_id: str | None = None  # optional VVVV:PPPP USB hub ID gating DRM hotplugs
+    modes: tuple = ()  # ((monitor_name, "WxH" or "WxH@Hz"), ...) restored if drifted
+
+
+def parse_mode_spec(spec):
+    match = MODE_SPEC_RE.fullmatch(spec.strip())
+    if not match:
+        return None
+    width = int(match.group(1))
+    height = int(match.group(2))
+    rate = float(match.group(3)) if match.group(3) is not None else None
+    if width < 1 or height < 1 or (rate is not None and rate <= 0):
+        return None
+    return width, height, rate
 
 
 def load_config(path):
@@ -92,7 +112,17 @@ def load_config(path):
     except (OSError, tomllib.TOMLDecodeError) as err:
         raise ConfigError(f"cannot read {path}: {err}") from None
 
-    unknown = sorted(set(data) - {"monitors", "hdr_monitors", "quiet_seconds", "off_seconds"})
+    allowed = {
+        "monitors",
+        "hdr_monitors",
+        "quiet_seconds",
+        "off_seconds",
+        "recover_on_startup",
+        "recover_on_wake",
+        "kvm_usb_id",
+        "modes",
+    }
+    unknown = sorted(set(data) - allowed)
     if unknown:
         raise ConfigError(f"{path}: unknown setting {', '.join(unknown)}")
 
@@ -120,7 +150,47 @@ def load_config(path):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ConfigError(f"{path}: {key} must be a whole number of seconds, at least 1")
             seconds[key] = value
-    return Config(monitors, hdr_monitors, **seconds)
+
+    flags = {}
+    for key in ("recover_on_startup", "recover_on_wake"):
+        if key in data:
+            value = data[key]
+            if not isinstance(value, bool):
+                raise ConfigError(f"{path}: {key} must be true or false")
+            flags[key] = value
+
+    kvm_usb_id = None
+    if "kvm_usb_id" in data:
+        value = data["kvm_usb_id"]
+        if not isinstance(value, str) or not USB_ID_RE.fullmatch(value.strip()):
+            raise ConfigError(f"{path}: kvm_usb_id must be VVVV:PPPP in hex (for example 1234:5678)")
+        kvm_usb_id = value.strip().lower()
+
+    modes = []
+    if "modes" in data:
+        raw_modes = data["modes"]
+        if not isinstance(raw_modes, dict):
+            raise ConfigError(f"{path}: modes must be a table mapping monitor names to WxH or WxH@Hz")
+        seen = set()
+        for entry, spec in raw_modes.items():
+            if not isinstance(entry, str) or not entry.strip():
+                raise ConfigError(f"{path}: modes keys must be non-empty monitor names")
+            clean_entry = entry.strip()
+            if clean_entry in seen:
+                raise ConfigError(f"{path}: modes names a monitor twice: {clean_entry}")
+            seen.add(clean_entry)
+            if not isinstance(spec, str) or parse_mode_spec(spec) is None:
+                raise ConfigError(f"{path}: mode for {clean_entry} must be WxH or WxH@Hz")
+            modes.append((clean_entry, spec.strip()))
+
+    return Config(
+        monitors,
+        hdr_monitors,
+        **seconds,
+        **flags,
+        kvm_usb_id=kvm_usb_id,
+        modes=tuple(modes),
+    )
 
 
 def log(msg):
@@ -244,6 +314,101 @@ def has_hdr_controls(state):
     return state.get("hdr") is not None and state.get("wcg") is not None
 
 
+def find_mode(output, spec):
+    """Return the matching mode dict from kscreen-doctor -j, or None."""
+    parsed = parse_mode_spec(spec)
+    if not parsed:
+        return None
+    width, height, rate = parsed
+    candidates = [
+        mode
+        for mode in output.get("modes", [])
+        if mode.get("size", {}).get("width") == width
+        and mode.get("size", {}).get("height") == height
+        and mode.get("id") is not None
+    ]
+    if not candidates:
+        return None
+    if rate is None:
+        return max(candidates, key=lambda mode: float(mode.get("refreshRate", 0)))
+    for mode in candidates:
+        if mode.get("name") == spec:
+            return mode
+    closest = min(candidates, key=lambda mode: abs(float(mode.get("refreshRate", 0)) - rate))
+    if abs(float(closest.get("refreshRate", 0)) - rate) <= 1.0:
+        return closest
+    return None
+
+
+def restore_modes(config, snapshot):
+    """Restore configured monitor modes that drifted (for example to 1024x768)."""
+    if not config.modes:
+        return True
+    entries = [entry for entry, _ in config.modes]
+    current = resolve(entries, snapshot)
+    args = []
+    expected = {}
+    for entry, spec in config.modes:
+        output = current.get(entry)
+        if not output or not output.get("connected") or not output.get("enabled"):
+            continue
+        wanted = find_mode(output, spec)
+        if not wanted:
+            log(f"{entry} on {output['name']}: mode {spec} not available")
+            continue
+        wanted_id = str(wanted["id"])
+        if str(output.get("currentModeId", "")) == wanted_id:
+            continue
+        args.append(f"output.{output['name']}.mode.{wanted_id}")
+        expected[entry] = (output["name"], wanted_id, wanted.get("name", spec))
+    if not args:
+        return True
+    summary = ", ".join(f"{name}={label} (id {mid})" for name, mid, label in expected.values())
+    log(f"restoring mode {summary}")
+    doctor(*args)
+    after = resolve(list(expected), outputs())
+    return all(
+        after.get(entry) and str(after[entry].get("currentModeId", "")) == wanted_id
+        for entry, (_name, wanted_id, _label) in expected.items()
+    )
+
+
+def usb_device_id(device):
+    """Return 'vvvv:pppp' in lowercase hex for a udev usb_device, or None."""
+    if device.get_property("DEVTYPE") != "usb_device":
+        return None
+    vendor = device.get_property("ID_VENDOR_ID")
+    model = device.get_property("ID_MODEL_ID")
+    if vendor and model:
+        try:
+            return f"{int(vendor, 16):04x}:{int(model, 16):04x}"
+        except ValueError:
+            pass
+    product = device.get_property("PRODUCT")
+    if product:
+        parts = product.split("/")
+        if len(parts) >= 2:
+            try:
+                return f"{int(parts[0], 16):04x}:{int(parts[1], 16):04x}"
+            except ValueError:
+                pass
+    return None
+
+
+def usb_device_present(usb_id):
+    """Return True if a USB device with 'vvvv:pppp' is currently attached."""
+    for vendor_path in glob.glob("/sys/bus/usb/devices/*/idVendor"):
+        device_dir = Path(vendor_path).parent
+        try:
+            vendor = Path(vendor_path).read_text().strip()
+            product = (device_dir / "idProduct").read_text().strip()
+            if f"{int(vendor, 16):04x}:{int(product, 16):04x}" == usb_id:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 class Recovery:
     def __init__(self, config, cycle_hdr=False, hdr_only=False):
         self.config = config
@@ -286,11 +451,22 @@ class Recovery:
                     enable.append(f"output.{target}.position.{pos['x']},{pos['y']}")
                     enable.append(f"output.{target}.priority.{saved['priority']}")
             doctor(*enable)
-            current = resolve(monitors, outputs())
+            snapshot = outputs()
+            current = resolve(monitors, snapshot)
             for m in monitors:
                 state = current.get(m)
                 if not state or not state.get("enabled") or not state.get("connected"):
                     return False
+            if self.config.modes:
+                self.stage = "modes"
+            elif not self.cycle_hdr:
+                return True
+            else:
+                self.stage = "hdr-off"
+
+        if self.stage == "modes":
+            if not restore_modes(self.config, outputs()):
+                return False
             if not self.cycle_hdr:
                 return True
             self.stage = "hdr-off"
@@ -378,8 +554,11 @@ class Watcher:
         self.recovery = None
         self.attempts = 0
         self.retry_after = 0
+        self.kvm_away = bool(config.kvm_usb_id and not usb_device_present(config.kvm_usb_id))
+        self.kvm_returned_at = None
 
-        self.udev = GUdev.Client(subsystems=["drm"])
+        subsystems = ["drm", "usb"] if config.kvm_usb_id else ["drm"]
+        self.udev = GUdev.Client(subsystems=subsystems)
         self.udev.connect("uevent", self._on_uevent)
 
         system_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
@@ -392,11 +571,47 @@ class Watcher:
             Gio.DBusSignalFlags.NONE,
             self._on_prepare_for_sleep,
         )
-        log(f"watching for login, wake and DRM hotplug to recover {', '.join(config.monitors)}")
-        self.schedule("session startup")
+        triggers = []
+        if config.recover_on_startup:
+            triggers.append("login")
+        if config.recover_on_wake:
+            triggers.append("wake")
+        if config.kvm_usb_id:
+            triggers.append(f"KVM USB {config.kvm_usb_id}")
+        else:
+            triggers.append("DRM hotplug")
+        log(f"watching {', '.join(triggers)} to recover {', '.join(config.monitors)}")
+        if config.recover_on_startup:
+            self.schedule("session startup")
 
     def _on_uevent(self, _client, action, device):
+        subsystem = device.get_subsystem()
+        if subsystem == "usb" and self.config.kvm_usb_id:
+            if usb_device_id(device) != self.config.kvm_usb_id:
+                return
+            if action == "remove":
+                self.kvm_away = True
+                self.kvm_returned_at = None
+                if self.pending is not None:
+                    GLib.source_remove(self.pending)
+                    self.pending = None
+                if self.recovery is not None and self.recovery.stage == "disable":
+                    self.recovery = None
+                log(f"KVM USB device {self.config.kvm_usb_id} disconnected")
+            elif action == "add" and self.kvm_away:
+                self.kvm_away = False
+                self.kvm_returned_at = time.monotonic()
+                log(f"KVM USB device {self.config.kvm_usb_id} reconnected")
+                self.schedule("KVM switch-back settled", hotplug=True)
+            return
         if action == "change" and device.get_property("HOTPLUG") == "1":
+            if self.config.kvm_usb_id:
+                returned = (
+                    self.kvm_returned_at is not None
+                    and time.monotonic() - self.kvm_returned_at < KVM_RETURN_WINDOW_S
+                )
+                if self.recovery is None and not returned:
+                    return
             self.schedule("DRM hotplug settled", hotplug=True)
 
     def _on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params):
@@ -411,7 +626,11 @@ class Watcher:
             self.retry_after = 0
             self.recovery = None
             self.attempts = 0
-            self.schedule("resumed from sleep")
+            self.kvm_returned_at = None
+            if self.config.kvm_usb_id:
+                self.kvm_away = not usb_device_present(self.config.kvm_usb_id)
+            if self.config.recover_on_wake:
+                self.schedule("resumed from sleep")
 
     def schedule(self, reason, hotplug=False):
         if (
@@ -445,6 +664,7 @@ class Watcher:
             self.recovery = None
             self.attempts = 0
             self.retry_after = 0
+            self.kvm_returned_at = None
             log("recovery complete; outputs verified")
         elif self.attempts < MAX_ATTEMPTS:
             # Do not apply the success cooldown here: the reconnect may be
@@ -471,9 +691,21 @@ def list_outputs(config, note=None):
             found = {}
             notes.append(str(err))
         for entry, output in found.items():
-            roles[output["name"]] = "retrain + HDR on --now" if entry in config.hdr_monitors else "retrain"
+            roles[output["name"]] = ["retrain + HDR on --now" if entry in config.hdr_monitors else "retrain"]
         missing = [m for m in config.monitors if m not in found]
-        if missing and found:
+        if config.modes:
+            mode_entries = [entry for entry, _ in config.modes]
+            try:
+                found_modes = resolve(mode_entries, snapshot)
+            except RuntimeError as err:
+                found_modes = {}
+                notes.append(str(err))
+            for entry, spec in config.modes:
+                if entry in found_modes:
+                    roles.setdefault(found_modes[entry]["name"], []).append(f"mode {spec}")
+                elif entry not in missing:
+                    missing.append(entry)
+        if missing and (found or config.modes):
             notes.append(f"not connected or not found: {', '.join(missing)}")
 
     rows = [("OUTPUT", "STATE", "NAME", "SERIAL", "PRODUCT", "HDR", "CONFIGURED")]
@@ -486,7 +718,7 @@ def list_outputs(config, note=None):
         hdr = ("on" if output["hdr"] else "off") if has_hdr_controls(output) else "-"
         rows.append((
             output["name"], state, edid.get("name", "-"), edid.get("serial", "-"),
-            edid.get("product", "-"), hdr, roles.get(output["name"], ""),
+            edid.get("product", "-"), hdr, ", ".join(roles.get(output["name"], ())),
         ))
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     for row in rows:

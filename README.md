@@ -91,8 +91,12 @@ hdr_monitors = ["Acme Q27 HDR"]
 
 Any of the NAME, SERIAL or PRODUCT values works. Two identical monitors share
 a name, so use their serial numbers. [config.example.toml](config.example.toml)
-documents the optional timing settings. Run `--list` again to check that the
-CONFIGURED column matches what you meant.
+documents the optional settings: timing (`quiet_seconds`, `off_seconds`),
+disabling startup or wake triggers (`recover_on_startup`, `recover_on_wake`),
+gating DRM hotplugs on the KVM's built-in USB hub (`kvm_usb_id`) so ordinary
+screen-blanking hotplugs are ignored, and restoring fallback resolutions under
+`[modes]`. Run `--list` again to check that the CONFIGURED column matches what
+you meant.
 
 Then start the service:
 

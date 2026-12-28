@@ -30,7 +30,20 @@ class FakeDisplays(unittest.TestCase):
         self.states = {
             "DP-1": dict(name="DP-1", enabled=True, connected=True, pos=dict(x=0, y=0), priority=2, rotation=1),
             "DP-3": dict(name="DP-3", enabled=True, connected=True, pos=dict(x=1920, y=0), priority=3, rotation=1, hdr=True, wcg=True),
-            "HDMI-A-1": dict(name="HDMI-A-1", enabled=True, connected=True, pos=dict(x=4480, y=0), priority=1, rotation=1),
+            "HDMI-A-1": dict(
+                name="HDMI-A-1",
+                enabled=True,
+                connected=True,
+                pos=dict(x=4480, y=0),
+                priority=1,
+                rotation=1,
+                currentModeId="12",
+                modes=[
+                    dict(id="11", name="1920x1080@60", refreshRate=60.0, size=dict(width=1920, height=1080)),
+                    dict(id="12", name="1920x1080@120", refreshRate=119.982, size=dict(width=1920, height=1080)),
+                    dict(id="20", name="1024x768@60", refreshRate=60.0, size=dict(width=1024, height=768)),
+                ],
+            ),
         }
         self.edids = {"DP-1": dict(name="Acme P24"), "DP-3": dict(name="Acme Q27 HDR"), "HDMI-A-1": dict(name="Other 27")}
         self.commands = []
@@ -49,6 +62,8 @@ class FakeDisplays(unittest.TestCase):
                     self.states[name]["pos"] = dict(x=x, y=y)
                 elif setting[0] == "priority":
                     self.states[name]["priority"] = int(setting[1])
+                elif setting[0] == "mode":
+                    self.states[name]["currentModeId"] = setting[1]
             return ""
 
         def outputs():
@@ -206,6 +221,35 @@ class RecoveryTests(FakeDisplays):
         self.assertTrue(app.Recovery(config, cycle_hdr=True).run())
         self.assertEqual(self.hdr_commands(), [])
 
+    def test_drifted_mode_is_restored_by_mode_id(self):
+        self.states["HDMI-A-1"]["currentModeId"] = "20"
+        config = app.Config(monitors=CONFIG.monitors, modes=(("Other 27", "1920x1080@120"),))
+        self.assertTrue(app.Recovery(config).run())
+        self.assertIn(("output.HDMI-A-1.mode.12",), self.commands)
+        self.assertEqual(self.states["HDMI-A-1"]["currentModeId"], "12")
+
+    def test_matching_mode_is_left_alone(self):
+        config = app.Config(monitors=CONFIG.monitors, modes=(("Other 27", "1920x1080@119.98"),))
+        self.assertTrue(app.Recovery(config).run())
+        self.assertFalse(any(".mode." in arg for args in self.commands for arg in args))
+
+    def test_mode_without_refresh_rate_picks_highest_refresh(self):
+        self.states["HDMI-A-1"]["currentModeId"] = "20"
+        config = app.Config(monitors=CONFIG.monitors, modes=(("Other 27", "1920x1080"),))
+        self.assertTrue(app.Recovery(config).run())
+        self.assertIn(("output.HDMI-A-1.mode.12",), self.commands)
+
+    def test_unapplied_mode_retries_without_reblanking_dp_outputs(self):
+        self.states["HDMI-A-1"]["currentModeId"] = "20"
+        config = app.Config(monitors=CONFIG.monitors, modes=(("Other 27", "1920x1080@120"),))
+        recovery = app.Recovery(config)
+        with patch.object(app, "restore_modes", side_effect=[False, True]):
+            self.assertFalse(recovery.run())
+            self.assertEqual(recovery.stage, "modes")
+            self.commands.clear()
+            self.assertTrue(recovery.run())
+        self.assertEqual(self.commands, [])
+
 
 class RecoverNowTests(FakeDisplays):
     def test_now_cycles_hdr_after_the_retrain(self):
@@ -316,8 +360,25 @@ class ConfigTests(unittest.TestCase):
             'monitors = ["Acme P24", "Acme Q27 HDR"]\n'
             'hdr_monitors = ["Acme Q27 HDR"]\n'
             "quiet_seconds = 20\n"
+            "recover_on_startup = false\n"
+            "recover_on_wake = false\n"
+            'kvm_usb_id = "1234:ABCD"\n'
+            "[modes]\n"
+            '"Other 27" = "1920x1080@120"\n'
         )
-        self.assertEqual(config, app.Config(("Acme P24", "Acme Q27 HDR"), ("Acme Q27 HDR",), 20, 4))
+        self.assertEqual(
+            config,
+            app.Config(
+                ("Acme P24", "Acme Q27 HDR"),
+                ("Acme Q27 HDR",),
+                20,
+                4,
+                recover_on_startup=False,
+                recover_on_wake=False,
+                kvm_usb_id="1234:abcd",
+                modes=(("Other 27", "1920x1080@120"),),
+            ),
+        )
 
     def test_mistakes_are_reported(self):
         for text, message in (
@@ -327,6 +388,11 @@ class ConfigTests(unittest.TestCase):
             ('monitors = ["A"]\nhdr_monitors = ["B"]', "must also be in monitors: B"),
             ('monitors = ["A"]\nquiet_seconds = 0', "at least 1"),
             ('monitors = ["A"]\noff_seconds = true', "whole number"),
+            ('monitors = ["A"]\nrecover_on_startup = "no"', "true or false"),
+            ('monitors = ["A"]\nrecover_on_wake = 1', "true or false"),
+            ('monitors = ["A"]\nkvm_usb_id = "bad"', "VVVV:PPPP"),
+            ('monitors = ["A"]\nmodes = "1920x1080"', "table"),
+            ('monitors = ["A"]\n[modes]\n"Other 27" = "badmode"', "WxH"),
             ('monitors = ["A"]\nquiet = 20', "unknown setting quiet"),
             ("monitors = [", "cannot read"),
         ):
@@ -340,15 +406,28 @@ class ConfigTests(unittest.TestCase):
 
 class ListTests(FakeDisplays):
     def test_list_marks_configured_monitors(self):
+        config = app.Config(
+            monitors=CONFIG.monitors,
+            hdr_monitors=CONFIG.hdr_monitors,
+            modes=(("Other 27", "1920x1080@120"),),
+        )
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            app.list_outputs(self.config)
+            app.list_outputs(config)
         lines = out.getvalue().splitlines()
         self.assertTrue(lines[0].startswith("OUTPUT"))
         row = next(line for line in lines if line.startswith("DP-3"))
         self.assertIn("Acme Q27 HDR", row)
         self.assertIn("retrain + HDR on --now", row)
-        self.assertTrue(next(line for line in lines if line.startswith("HDMI-A-1")).endswith("-"))
+        hdmi = next(line for line in lines if line.startswith("HDMI-A-1"))
+        self.assertIn("mode 1920x1080@120", hdmi)
+
+
+def fake_device(subsystem, **props):
+    dev = Mock()
+    dev.get_subsystem.return_value = subsystem
+    dev.get_property.side_effect = lambda key: props.get(key)
+    return dev
 
 
 class WatcherTests(unittest.TestCase):
@@ -410,6 +489,58 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(self.watcher.recovery.stage, "disable")
         self.assertFalse(self.watcher.recovery.cycle_hdr)
         self.timer.assert_called_with(CONFIG.quiet_seconds, self.watcher._fire, "resumed from sleep")
+
+    def test_startup_and_wake_triggers_can_be_disabled(self):
+        self.timer.reset_mock()
+        cfg = app.Config(monitors=CONFIG.monitors, recover_on_startup=False, recover_on_wake=False)
+        watcher = app.Watcher(cfg)
+        self.timer.assert_not_called()
+        watcher._on_prepare_for_sleep(None, None, None, None, None, app.GLib.Variant("(b)", (False,)))
+        self.timer.assert_not_called()
+
+    def test_kvm_usb_gate_ignores_dpms_hotplug_and_triggers_on_switch_back(self):
+        self.timer.reset_mock()
+        cfg = app.Config(monitors=CONFIG.monitors, recover_on_startup=False, kvm_usb_id="0abc:0def")
+        with patch.object(app, "usb_device_present", return_value=True):
+            watcher = app.Watcher(cfg)
+        # Ordinary DPMS blank/wake DRM hotplug without KVM USB disconnect is ignored.
+        watcher._on_uevent(None, "change", fake_device("drm", HOTPLUG="1"))
+        self.timer.assert_not_called()
+
+        # KVM switch away disconnects the USB hub (using kernel PRODUCT format without leading zeroes).
+        usb_dev = fake_device("usb", DEVTYPE="usb_device", PRODUCT="abc/def/100")
+        watcher._on_uevent(None, "remove", usb_dev)
+        self.assertTrue(watcher.kvm_away)
+        watcher._on_uevent(None, "change", fake_device("drm", HOTPLUG="1"))
+        self.timer.assert_not_called()
+
+        # KVM switch back reconnects the USB hub and schedules recovery; DRM hotplug extends the quiet timer.
+        watcher._on_uevent(None, "add", usb_dev)
+        self.assertFalse(watcher.kvm_away)
+        self.assertEqual(self.timer.call_count, 1)
+        watcher._on_uevent(None, "change", fake_device("drm", HOTPLUG="1"))
+        self.assertEqual(self.timer.call_count, 2)
+
+    def test_kvm_usb_disconnect_cancels_pending_untouched_recovery(self):
+        self.timer.reset_mock()
+        cfg = app.Config(monitors=CONFIG.monitors, recover_on_startup=False, kvm_usb_id="1234:5678")
+        with patch.object(app, "usb_device_present", return_value=False):
+            watcher = app.Watcher(cfg)
+        usb_dev = fake_device("usb", DEVTYPE="usb_device", ID_VENDOR_ID="1234", ID_MODEL_ID="5678")
+        watcher._on_uevent(None, "add", usb_dev)
+        self.assertIsNotNone(watcher.pending)
+        watcher._on_uevent(None, "remove", usb_dev)
+        self.assertIsNone(watcher.pending)
+        self.assertIsNone(watcher.recovery)
+        self.assertTrue(watcher.kvm_away)
+
+    def test_kvm_usb_gate_still_allows_wake_recovery_when_enabled(self):
+        self.timer.reset_mock()
+        cfg = app.Config(monitors=CONFIG.monitors, recover_on_startup=False, recover_on_wake=True, kvm_usb_id="1234:5678")
+        with patch.object(app, "usb_device_present", return_value=True):
+            watcher = app.Watcher(cfg)
+        watcher._on_prepare_for_sleep(None, None, None, None, None, app.GLib.Variant("(b)", (False,)))
+        self.timer.assert_called_once_with(cfg.quiet_seconds, watcher._fire, "resumed from sleep")
 
 
 class CommandTests(unittest.TestCase):
